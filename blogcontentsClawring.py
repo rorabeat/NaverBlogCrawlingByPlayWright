@@ -9,9 +9,14 @@ UTF-8 텍스트 파일로 저장합니다.
 또는 키워드와 크롤링할 갯수를 입력받아 자동으로 블로그를 검색하고 크롤링합니다.
 
 필요 패키지 설치:
-    pip install requests beautifulsoup4
+    pip install -r requirements.txt
+
+브라우저 모드(--mode browser)는 selenium, undetected-chromedriver가 추가로 필요합니다.
+
+이 도구의 이용은 각 서비스 이용약관·robots.txt 및 관련 법령을 준수할 책임이 사용자에게 있습니다.
 """
 
+import argparse
 import os
 import re
 import sys
@@ -33,24 +38,6 @@ _USER_AGENTS = [
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 ]
 
-# G_add_blogger_by_mainPage.py에서 필요한 함수들 import
-try:
-    import sys
-    import os
-    # 상위 디렉토리 경로 추가
-    parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if parent_dir not in sys.path:
-        sys.path.insert(0, parent_dir)
-
-    from G_add_blogger_by_mainPage import get_top_bloggers_from_main_page
-    BLOGGER_SEARCH_AVAILABLE = True
-except ImportError as e:
-    BLOGGER_SEARCH_AVAILABLE = False
-    print(f"경고: G_add_blogger_by_mainPage.py를 찾을 수 없습니다. 키워드 검색 기능이 비활성화됩니다.")
-    print(f"Import 오류: {e}")
-    print("현재 경로:", os.getcwd())
-    print("스크립트 경로:", os.path.abspath(__file__))
-
 
 def get_base_dir() -> str:
     """
@@ -60,6 +47,19 @@ def get_base_dir() -> str:
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def load_project_dotenv() -> bool:
+    """
+    프로젝트 루트(스크립트 또는 exe와 같은 폴더)의 .env 를 로드한다.
+    현재 작업 디렉터리와 무관하게 API 키 등을 읽을 수 있다.
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return False
+    env_path = os.path.join(get_base_dir(), ".env")
+    return load_dotenv(env_path)
 
 
 def _safe_folder_name(name: str) -> str:
@@ -72,7 +72,7 @@ def _safe_folder_name(name: str) -> str:
 def get_result_dir(date_included: bool = True, keyword: Optional[str] = None) -> str:
     """
     크롤링 결과 저장 폴더 경로 반환.
-    result/YYYYMMDD 또는 result/YYYYMMDD/keyword 형식.
+    result/YYYYMMDD 또는 result/YYYYMMDD/YYYYMMDD_keyword 형식.
     """
     base_dir = get_base_dir()
     result_base = os.path.join(base_dir, "result")
@@ -82,7 +82,8 @@ def get_result_dir(date_included: bool = True, keyword: Optional[str] = None) ->
     date_dir = os.path.join(result_base, date_str)
     if keyword:
         safe_keyword = _safe_folder_name(keyword)
-        return os.path.join(date_dir, safe_keyword)
+        folder_name = f"{date_str}_{safe_keyword}"
+        return os.path.join(date_dir, folder_name)
     return date_dir
 
 
@@ -489,6 +490,80 @@ class NaverBlogCrawler:
         return filepath
 
 
+def _uc_modifier_key():
+    """Ctrl+A: Windows/Linux Control, macOS Command."""
+    from selenium.webdriver.common.keys import Keys
+    return Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
+
+
+def _create_uc_driver(headless: bool = False):
+    """
+    undetected-chromedriver 단일 인스턴스.
+    배치 시 한 드라이버로 여러 URL을 순회(시작·종료 오버헤드·탐지 패턴 완화).
+    """
+    import undetected_chromedriver as uc
+    opts = uc.ChromeOptions()
+    return uc.Chrome(options=opts, use_subprocess=True, headless=headless)
+
+
+def crawl_blog_post_browser(
+    driver: Any,
+    crawler: "NaverBlogCrawler",
+    post_url: str,
+    frame_wait_sec: int = 45,
+) -> Tuple[str, str, str, str, str]:
+    """
+    브라우저에서 포스트 URL을 연 뒤 iframe#mainFrame에서 body 포커스 → Ctrl+A →
+    Selection 문자열(비면 innerText 폴백). 메타는 동일 HTML로 BeautifulSoup 파싱 재사용.
+    return: (title, content, filename, blogger_name, publish_date)
+    """
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.common.exceptions import TimeoutException
+
+    crawler.parse_blog_url(post_url)
+    wait = WebDriverWait(driver, frame_wait_sec)
+
+    driver.switch_to.default_content()
+    driver.get(post_url)
+
+    try:
+        wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "mainFrame")))
+    except TimeoutException:
+        pass
+
+    wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+    body = driver.find_element(By.TAG_NAME, "body")
+    body.click()
+    mod = _uc_modifier_key()
+    body.send_keys(mod, "a")
+    time.sleep(0.25)
+
+    selected = driver.execute_script("return window.getSelection().toString();") or ""
+    content = selected.strip()
+    if not content:
+        content = (
+            driver.execute_script(
+                "return document.body ? (document.body.innerText || '') : '';"
+            )
+            or ""
+        ).strip()
+    if not content:
+        content = "본문 내용이 없습니다"
+
+    soup = BeautifulSoup(driver.page_source, "html.parser")
+    title = crawler.extract_title(soup)
+    blogger_name, publish_date = crawler.extract_blogger_info(soup)
+
+    now = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_title = crawler._sanitize_filename(title)
+    filename = f"{safe_title}_{now}.txt"
+
+    driver.switch_to.default_content()
+    return title, content, filename, blogger_name, publish_date
+
+
 def get_blog_posts_by_keyword(keyword: str, count: int) -> List[str]:
     """
     키워드로 블로그 검색하여 포스트 URL들 반환
@@ -496,8 +571,7 @@ def get_blog_posts_by_keyword(keyword: str, count: int) -> List[str]:
     try:
         # 환경변수 로드
         import os
-        from dotenv import load_dotenv
-        load_dotenv()
+        load_project_dotenv()
 
         client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
         client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
@@ -538,47 +612,89 @@ def get_blog_posts_by_keyword(keyword: str, count: int) -> List[str]:
         raise RuntimeError(f"블로그 검색 실패: {e}")
 
 
-def crawl_multiple_posts(post_urls: List[str], keyword: str = None) -> None:
+def crawl_multiple_posts(
+    post_urls: List[str],
+    keyword: str = None,
+    mode: str = "http",
+    headless: bool = False,
+) -> Tuple[List[str], str]:
     """
     여러 개의 블로그 포스트를 크롤링
     keyword: 검색 키워드 (지정시 키워드 폴더에 저장)
+    mode: "http" (requests+BeautifulSoup) 또는 "browser" (undetected-chromedriver)
+
+    Returns:
+        (저장에 성공한 txt 파일 절대경로 목록, 출력 디렉토리)
     """
     crawler = NaverBlogCrawler()
     success_count = 0
     fail_count = 0
+    saved_paths: List[str] = []
 
-    # 출력 디렉토리: exe/스크립트 위치/result/날짜(YYYYMMDD)/[키워드]
+    # 출력 디렉토리: exe/스크립트 위치/result/날짜(YYYYMMDD)/YYYYMMDD_키워드
     output_dir = get_result_dir(date_included=True, keyword=keyword)
 
-    print(f"\n총 {len(post_urls)}개의 블로그 포스트를 크롤링합니다...")
+    print(f"\n총 {len(post_urls)}개의 블로그 포스트를 크롤링합니다... (모드: {mode})")
     print(f"저장 폴더: {output_dir}")
     print("-" * 60)
 
     # 첫 요청 전 짧은 대기 (즉시 연속 요청 패턴 회피)
     _random_delay(1.0, 3.0)
 
-    for i, post_url in enumerate(post_urls, 1):
+    if mode == "browser":
+        driver = _create_uc_driver(headless=headless)
         try:
-            # 포스트 간 사람처럼 간격 두기 (탐지 회피)
-            if i > 1:
-                delay = random.uniform(3.0, 8.0)
-                print(f"[POST_DELAY] 다음 글까지 {delay:.2f}초 대기 중...")
-                time.sleep(delay)
+            for i, post_url in enumerate(post_urls, 1):
+                try:
+                    if i > 1:
+                        delay = random.uniform(3.0, 8.0)
+                        print(f"[POST_DELAY] 다음 글까지 {delay:.2f}초 대기 중...")
+                        time.sleep(delay)
 
-            print(f"\n[{i}/{len(post_urls)}] 크롤링 시작: {post_url}")
+                    print(f"\n[{i}/{len(post_urls)}] 크롤링 시작 (browser): {post_url}")
+                    title, content, filename, blogger_name, publish_date = crawl_blog_post_browser(
+                        driver, crawler, post_url
+                    )
+                    print(f"추출된 제목: {title}")
+                    print(f"본문 길이: {len(content)}자")
+                    saved_path = crawler.save_to_file(
+                        title, content, filename, post_url, blogger_name, publish_date, output_dir
+                    )
+                    saved_paths.append(saved_path)
+                    print(f"✓ 성공: {saved_path}")
+                    success_count += 1
+                except Exception as e:
+                    print(f"✗ 실패: {e}")
+                    fail_count += 1
+                    try:
+                        driver.switch_to.default_content()
+                    except Exception:
+                        pass
+        finally:
+            driver.quit()
+    else:
+        for i, post_url in enumerate(post_urls, 1):
+            try:
+                if i > 1:
+                    delay = random.uniform(3.0, 8.0)
+                    print(f"[POST_DELAY] 다음 글까지 {delay:.2f}초 대기 중...")
+                    time.sleep(delay)
 
-            # 블로그 크롤링
-            title, content, filename, blogger_name, publish_date = crawler.crawl_blog_post(post_url)
+                print(f"\n[{i}/{len(post_urls)}] 크롤링 시작: {post_url}")
 
-            # 파일 저장
-            saved_path = crawler.save_to_file(title, content, filename, post_url, blogger_name, publish_date, output_dir)
+                title, content, filename, blogger_name, publish_date = crawler.crawl_blog_post(post_url)
 
-            print(f"✓ 성공: {saved_path}")
-            success_count += 1
+                saved_path = crawler.save_to_file(
+                    title, content, filename, post_url, blogger_name, publish_date, output_dir
+                )
+                saved_paths.append(saved_path)
 
-        except Exception as e:
-            print(f"✗ 실패: {e}")
-            fail_count += 1
+                print(f"✓ 성공: {saved_path}")
+                success_count += 1
+
+            except Exception as e:
+                print(f"✗ 실패: {e}")
+                fail_count += 1
 
     print("\n" + "="*60)
     print("크롤링 완료!")
@@ -587,6 +703,8 @@ def crawl_multiple_posts(post_urls: List[str], keyword: str = None) -> None:
     if success_count > 0:
         print(f"저장 위치: {output_dir}")
     print("="*60)
+
+    return saved_paths, output_dir
 
 
 def get_user_input() -> Tuple[str, int]:
@@ -636,17 +754,57 @@ def get_user_input() -> Tuple[str, int]:
 
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description="네이버 블로그 크롤링")
+    p.add_argument(
+        "--mode",
+        choices=["http", "browser"],
+        default="http",
+        help="http: requests+BeautifulSoup, browser: undetected-chromedriver+Selenium",
+    )
+    p.add_argument(
+        "--url",
+        type=str,
+        default=None,
+        help="단일 포스트 URL (지정 시 키워드/API 검색 생략)",
+    )
+    p.add_argument("--keyword", type=str, default=None, help="비대화식: 검색 키워드")
+    p.add_argument("--count", type=int, default=None, help="비대화식: 크롤링할 개수 (1~100)")
+    p.add_argument(
+        "--headless",
+        action="store_true",
+        help="browser 모드에서 헤드리스 Chrome (기본은 창 표시)",
+    )
+    return p.parse_args()
+
+
 def main():
     """메인 함수"""
+    args = parse_args()
     try:
-        # 키워드 검색 및 크롤링
-        keyword, count = get_user_input()
+        if args.url:
+            u = args.url.strip()
+            if not u:
+                print("❌ --url 값이 비어 있습니다.")
+                return
+            crawl_multiple_posts([u], keyword=None, mode=args.mode, headless=args.headless)
+            return
 
-        # 블로그 검색
-        post_urls = get_blog_posts_by_keyword(keyword, count)
+        if args.keyword is not None and args.count is not None:
+            if not (1 <= args.count <= 100):
+                print("❌ --count는 1~100 사이여야 합니다.")
+                return
+            keyword = args.keyword.strip()
+            if not keyword:
+                print("❌ --keyword가 비어 있습니다.")
+                return
+            post_urls = get_blog_posts_by_keyword(keyword, args.count)
+        else:
+            keyword, count = get_user_input()
+            post_urls = get_blog_posts_by_keyword(keyword, count)
 
         if not post_urls:
-            print(f"\n❌ '{keyword}' 키워드로 검색된 블로그가 없습니다.")
+            print(f"\n❌ 검색된 블로그가 없습니다.")
             print("다른 키워드를 시도해보세요.")
             return
 
@@ -654,8 +812,7 @@ def main():
         for i, url in enumerate(post_urls, 1):
             print(f"  {i}. {url}")
 
-        # 크롤링 시작
-        crawl_multiple_posts(post_urls, keyword)
+        crawl_multiple_posts(post_urls, keyword=keyword, mode=args.mode, headless=args.headless)
 
     except KeyboardInterrupt:
         print("\n\n👋 프로그램을 종료합니다.")

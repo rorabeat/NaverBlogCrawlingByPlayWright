@@ -78,7 +78,7 @@ def main():
     hidden_imports = [
         "requests",
         "bs4",
-        "dotenv",  # get_blog_posts_by_keyword() 내부에서 from dotenv import load_dotenv
+        "dotenv",  # load_project_dotenv() — 프로젝트 폴더 .env 로드
         "charset_normalizer",  # requests 의존성
         "idna",  # requests/urllib3 URL 처리
         "soupsieve",  # beautifulsoup4 CSS 셀렉터 (bs4 4.12+)

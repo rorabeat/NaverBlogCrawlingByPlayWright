@@ -8,3 +8,11 @@ requests>=2.28.0
 beautifulsoup4>=4.11.0
 
 python-dotenv>=1.0.0
+
+# AI 글작성 (OpenAI / Google Gemini)
+openai>=1.40.0
+google-generativeai>=0.8.0
+
+# 브라우저 모드 (--mode browser): undetected-chromedriver + Selenium
+selenium>=4.15.0
+undetected-chromedriver>=3.5.0
