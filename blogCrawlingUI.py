@@ -5,14 +5,16 @@
 
 이 애플리케이션은 네이버 블로그 크롤링을 위한 GUI 인터페이스를 제공합니다.
 
-AI 지침(멀티라인)은 스크립트 폴더의 ai_guidelines.txt 에 저장·로드됩니다.
-검색 키워드·크롤 개수·API 제공자·모델·글작성 소스 폴더는 gui_preferences.json 에 저장되어 다음 실행 시 복원됩니다.
-입력·선택 변경 시 곧바로(또는 지침은 잠시 후) 자동 저장됩니다.
+시스템 프롬프트·AI 지침(사용자 프롬프트, 멀티라인)은 각각 「파일 불러오기」로 txt를 선택하거나
+기본(ai_system_prompt.txt, ai_guidelines.txt)에서 시작 시 로드됩니다.
+「시스템 프롬프트 저장하기」「지침 저장하기」는 다른 이름·경로로 저장할 수 있는 저장 대화상자를 띄웁니다.
+검색 키워드·크롤 개수·API 제공자·모델·글작성 소스 폴더·시스템·지침 파일 경로는 gui_preferences.json 에 저장되어 다음 실행 시 복원됩니다.
+입력·선택 변경 시 gui_preferences.json 은 자동 저장됩니다.
 AI 글작성 API 호출 성공 횟수는 api_usage_stats.json 에 누적됩니다.
 네이버·OpenAI·Gemini 등 API 키는 프로젝트 폴더의 .env 파일에 넣으면 자동으로 읽습니다.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -25,17 +27,36 @@ import webbrowser
 import re
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
+from typing import Optional
 
-# 스크립트가 있는 폴더를 모듈 검색 경로에 추가 (다른 경로에서 실행해도 동일 폴더의 모듈을 찾을 수 있도록)
-_script_dir = Path(__file__).resolve().parent
+# 스크립트/exe가 있는 폴더 (PyInstaller 단일 exe는 __file__이 임시 폴더이므로 frozen 시 exe 디렉터리 사용)
+def _app_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+_script_dir = _app_base_dir()
 if str(_script_dir) not in sys.path:
     sys.path.insert(0, str(_script_dir))
 
-# AI 지침 저장 경로 (UTF-8 텍스트)
+# AI 시스템·지침 기본 경로 (.txt, 최초 실행·경로 미지정 시)
+AI_SYSTEM_PROMPT_PATH = _script_dir / "ai_system_prompt.txt"
 AI_GUIDELINES_PATH = _script_dir / "ai_guidelines.txt"
 # GUI 검색·크롤 개수·API 제공자·소스 폴더
 GUI_PREFERENCES_PATH = _script_dir / "gui_preferences.json"
 OPENAI_USAGE_URL = "https://platform.openai.com/settings/organization/usage"
+
+
+def _decode_guidelines_file_bytes(raw: bytes) -> Optional[str]:
+    """메모장(UTF-8 BOM)·UTF-8·CP949 순으로 디코딩. 모두 실패하면 None."""
+    for enc in ("utf-8-sig", "utf-8", "cp949"):
+        try:
+            return raw.decode(enc).replace("\r\n", "\n")
+        except UnicodeDecodeError:
+            continue
+    return None
+
 
 # blogcontentsClawring.py에서 필요한 함수들 import
 try:
@@ -46,14 +67,18 @@ try:
         load_project_dotenv,
     )
     from blog_ai_complete import (
+        AI_TEMPERATURE_CHOICES_UI,
         OPENAI_MODEL_CHOICES,
         GEMINI_MODEL_CHOICES,
-        count_distinct_txt_parent_folders,
+        coerce_ai_temperature,
+        format_ai_temperature_ui,
+        export_html_from_completed_md_in_folder,
         process_folder_combined,
-        process_session_txt_paths_combined,
+        process_folder_combined_direct,
         default_crawl_txt_folder,
         list_txt_files_in_folder,
         get_blog_api_usage_stats,
+        embedded_system_prompt_default,
     )
 except ImportError as e:
     err_msg = f"blogcontentsClawring.py를 불러올 수 없습니다.\n\n{e}"
@@ -175,9 +200,25 @@ class BlogCrawlerGUI:
         )
         self.gemini_model_hint_label.grid(row=2, column=2, sticky=tk.W, padx=(10, 0), pady=2)
 
+        ttk.Label(ai_frame, text="Temperature:").grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.ai_temperature_var = tk.StringVar(value=AI_TEMPERATURE_CHOICES_UI[0])
+        self.ai_temperature_combo = ttk.Combobox(
+            ai_frame,
+            textvariable=self.ai_temperature_var,
+            values=AI_TEMPERATURE_CHOICES_UI,
+            state="readonly",
+            width=8,
+        )
+        self.ai_temperature_combo.grid(row=3, column=1, sticky=tk.W, padx=(8, 0), pady=2)
+        ttk.Label(
+            ai_frame,
+            text="(OpenAI·Gemini 글작성 공통, 0.75~1.0 · 0.05 간격)",
+            wraplength=520,
+        ).grid(row=3, column=2, sticky=tk.W, padx=(10, 0), pady=2)
+
         self.api_usage_stats_var = tk.StringVar(value="")
         usage_block = ttk.Frame(ai_frame)
-        usage_block.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(4, 2))
+        usage_block.grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=(4, 2))
         ttk.Label(usage_block, textvariable=self.api_usage_stats_var, wraplength=700).pack(
             anchor=tk.W
         )
@@ -194,14 +235,61 @@ class BlogCrawlerGUI:
             lambda _e: webbrowser.open(OPENAI_USAGE_URL),
         )
 
-        ttk.Label(ai_frame, text="지침(프롬프트):").grid(row=4, column=0, sticky=(tk.N, tk.W), pady=(8, 2))
+        ttk.Label(ai_frame, text="시스템 프롬프트:").grid(row=5, column=0, sticky=(tk.N, tk.W), pady=(8, 2))
+        self.system_prompt_text = tk.Text(ai_frame, height=5, width=60, wrap=tk.WORD)
+        self.system_prompt_text.grid(row=5, column=1, columnspan=2, sticky=(tk.W, tk.E), padx=(8, 0), pady=(8, 2))
+
+        system_prompt_btn_row = ttk.Frame(ai_frame)
+        system_prompt_btn_row.grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=(0, 4))
+        self.load_system_prompt_button = ttk.Button(
+            system_prompt_btn_row,
+            text="파일 불러오기",
+            command=self.load_system_prompt_from_txt_file,
+        )
+        self.load_system_prompt_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.save_system_prompt_button = ttk.Button(
+            system_prompt_btn_row,
+            text="시스템 프롬프트 저장하기",
+            command=self.save_system_prompt_to_txt_file,
+        )
+        self.save_system_prompt_button.pack(side=tk.LEFT, padx=(0, 12))
+        self.system_prompt_path_label = ttk.Label(
+            system_prompt_btn_row,
+            text="",
+            foreground="gray",
+            wraplength=520,
+        )
+        self.system_prompt_path_label.pack(side=tk.LEFT)
+
+        ttk.Label(ai_frame, text="지침(프롬프트):").grid(row=7, column=0, sticky=(tk.N, tk.W), pady=(8, 2))
         self.guidelines_text = tk.Text(ai_frame, height=5, width=60, wrap=tk.WORD)
-        self.guidelines_text.grid(row=4, column=1, columnspan=2, sticky=(tk.W, tk.E), padx=(8, 0), pady=(8, 2))
-        self.guidelines_text.bind("<KeyRelease>", self._schedule_guidelines_autosave)
+        self.guidelines_text.grid(row=7, column=1, columnspan=2, sticky=(tk.W, tk.E), padx=(8, 0), pady=(8, 2))
+
+        guidelines_btn_row = ttk.Frame(ai_frame)
+        guidelines_btn_row.grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=(0, 4))
+        self.load_guidelines_button = ttk.Button(
+            guidelines_btn_row,
+            text="파일 불러오기",
+            command=self.load_guidelines_from_txt_file,
+        )
+        self.load_guidelines_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.save_guidelines_button = ttk.Button(
+            guidelines_btn_row,
+            text="지침 저장하기",
+            command=self.save_guidelines_to_txt_file,
+        )
+        self.save_guidelines_button.pack(side=tk.LEFT, padx=(0, 12))
+        self.guidelines_path_label = ttk.Label(
+            guidelines_btn_row,
+            text="",
+            foreground="gray",
+            wraplength=520,
+        )
+        self.guidelines_path_label.pack(side=tk.LEFT)
 
         src_row = ttk.Frame(ai_frame)
-        src_row.grid(row=5, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(6, 0))
-        ttk.Label(src_row, text="「글작성하기」 txt 소스:").pack(side=tk.LEFT)
+        src_row.grid(row=9, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(6, 0))
+        ttk.Label(src_row, text="글작성 소스 폴더:").pack(side=tk.LEFT)
         self.pick_folder_button = ttk.Button(src_row, text="폴더 선택", command=self.pick_ai_source_folder)
         self.pick_folder_button.pack(side=tk.LEFT, padx=(8, 0))
         self.clear_folder_button = ttk.Button(src_row, text="기본으로", command=self.clear_ai_source_folder)
@@ -215,14 +303,22 @@ class BlogCrawlerGUI:
         button_frame = ttk.Frame(main_frame)
         button_frame.grid(row=3, column=0, pady=(10, 14), padx=(0, 12), sticky=tk.W)
 
-        self.start_button = ttk.Button(button_frame, text="크롤링 시작",
-                                     command=self.start_crawl_only, style="Accent.TButton")
-        self.start_button.grid(row=0, column=0, padx=(0, 8))
-
         self.automation_button = ttk.Button(button_frame, text="자동화", command=self.start_automation_crawl)
-        self.automation_button.grid(row=0, column=1, padx=(0, 8))
+        self.automation_button.grid(row=0, column=0, padx=(0, 8))
 
-        self.ai_write_button = ttk.Button(button_frame, text="글작성하기", command=self.start_ai_write)
+        self.start_button = ttk.Button(
+            button_frame,
+            text="1 크롤링 시작",
+            command=self.start_crawl_only,
+            style="Accent.TButton",
+        )
+        self.start_button.grid(row=0, column=1, padx=(0, 8))
+
+        self.ai_write_button = ttk.Button(
+            button_frame,
+            text="2 글작성하기 · HTML",
+            command=self.start_ai_write,
+        )
         self.ai_write_button.grid(row=0, column=2, padx=(0, 8))
 
         self.stop_button = ttk.Button(button_frame, text="중지", command=self.stop_crawling, state="disabled")
@@ -289,21 +385,25 @@ class BlogCrawlerGUI:
         self.ai_thread = None
         self._pending_auto_ai = False
         self._guidelines_snapshot = ""
+        self._system_prompt_snapshot = ""
         self._provider_snapshot = "auto"
         self._openai_model_snapshot = OPENAI_MODEL_CHOICES[0]
         self._gemini_model_snapshot = GEMINI_MODEL_CHOICES[0]
+        self._ai_temperature_snapshot = float(coerce_ai_temperature(None))
         self.ai_custom_folder = None
         self.total_posts = 0
         self.completed_posts = 0
         self.current_post_index = 0
         self.total_delay_seconds = 0.0
-        self._guidelines_autosave_after_id = None
         self._progress_context = "idle"
 
         self._prefs_loading = False
+        self.guidelines_file_path = AI_GUIDELINES_PATH.resolve()
+        self.system_prompt_file_path = AI_SYSTEM_PROMPT_PATH.resolve()
+        self._load_gui_preferences()
+        self._load_system_prompt_from_disk()
         self._load_guidelines_from_disk()
         self.refresh_ai_source_description()
-        self._load_gui_preferences()
         self._bind_gui_preferences_traces()
         self._bind_selection_autosave()
         self._sync_provider_dependent_widgets()
@@ -400,7 +500,13 @@ class BlogCrawlerGUI:
 
         if self.total_posts > 0:
             ratio = self.completed_posts / self.total_posts
-            if self._progress_context == "automation_crawl":
+            n_seq = getattr(self, "_auto_seq_n_keywords", 0)
+            if self._progress_context == "automation_crawl" and n_seq > 1:
+                seg = 100.0 / n_seq
+                i_kw = getattr(self, "_auto_seq_kw_i", 1)
+                base = (i_kw - 1) * seg
+                percent = base + 0.5 * seg * ratio
+            elif self._progress_context == "automation_crawl":
                 percent = ratio * 85.0
             else:
                 percent = ratio * 100.0
@@ -445,6 +551,10 @@ class BlogCrawlerGUI:
         unique_keywords = list(dict.fromkeys(keywords))
         return unique_keywords
 
+    def _parse_keywords_only(self):
+        """검증·다이얼로그 없이 키워드 입력란만 파싱."""
+        return self.parse_keywords(self.keyword_var.get().strip())
+
     def _keyword_preview(self, keywords):
         keyword_preview = ", ".join(keywords)
         if len(keyword_preview) > 70:
@@ -465,8 +575,53 @@ class BlogCrawlerGUI:
             return None
         return keywords, count
 
+    def _read_guidelines_file_stripped(self) -> str:
+        """현재 지침 파일 경로에서 읽기(인코딩 폴백). 실패·없음이면 빈 문자열."""
+        try:
+            p = self.guidelines_file_path
+            if not p.is_file():
+                return ""
+            raw = p.read_bytes()
+            dec = _decode_guidelines_file_bytes(raw)
+            if dec is None:
+                return ""
+            return dec.strip()
+        except OSError:
+            return ""
+
+    def _read_system_prompt_file_stripped(self) -> str:
+        """현재 시스템 프롬프트 파일 경로에서 읽기. 실패·없음이면 빈 문자열."""
+        try:
+            p = self.system_prompt_file_path
+            if not p.is_file():
+                return ""
+            raw = p.read_bytes()
+            dec = _decode_guidelines_file_bytes(raw)
+            if dec is None:
+                return ""
+            return dec.strip()
+        except OSError:
+            return ""
+
     def _snapshot_guidelines_and_provider(self):
-        self._guidelines_snapshot = self.guidelines_text.get("1.0", tk.END).strip()
+        # API에는 편집창 내용이 우선. 창이 비어 있으면 디스크의 현재 파일을 사용
+        # (외부에서 txt만 수정한 경우·시작 시 로드 실패 등 보완).
+        sy = (
+            self.system_prompt_text.get("1.0", tk.END)
+            .replace("\r\n", "\n")
+            .rstrip("\n")
+            .strip()
+        )
+        self._system_prompt_snapshot = sy if sy else self._read_system_prompt_file_stripped()
+        if not self._system_prompt_snapshot.strip():
+            self._system_prompt_snapshot = embedded_system_prompt_default()
+        w = (
+            self.guidelines_text.get("1.0", tk.END)
+            .replace("\r\n", "\n")
+            .rstrip("\n")
+            .strip()
+        )
+        self._guidelines_snapshot = w if w else self._read_guidelines_file_stripped()
         self._provider_snapshot = (self.ai_provider_var.get() or "auto").strip()
         self._openai_model_snapshot = (
             (self.openai_model_var.get() or "").strip() or OPENAI_MODEL_CHOICES[0]
@@ -474,48 +629,222 @@ class BlogCrawlerGUI:
         self._gemini_model_snapshot = (
             (self.gemini_model_var.get() or "").strip() or GEMINI_MODEL_CHOICES[0]
         )
+        t_s = (self.ai_temperature_var.get() or "").strip()
+        self._ai_temperature_snapshot = coerce_ai_temperature(t_s)
+
+    def _refresh_guidelines_path_display(self):
+        try:
+            p = self.guidelines_file_path.resolve()
+        except OSError:
+            p = self.guidelines_file_path
+        self.guidelines_path_label.config(text=f"(현재 파일: {p.name}  |  {p})")
+
+    def _refresh_system_prompt_path_display(self):
+        try:
+            p = self.system_prompt_file_path.resolve()
+        except OSError:
+            p = self.system_prompt_file_path
+        self.system_prompt_path_label.config(text=f"(현재 파일: {p.name}  |  {p})")
+
+    def _load_system_prompt_from_disk(self):
+        try:
+            p = self.system_prompt_file_path
+            self.system_prompt_text.delete("1.0", tk.END)
+            if p.is_file():
+                raw = p.read_bytes()
+                text = _decode_guidelines_file_bytes(raw)
+                if text is not None:
+                    self.system_prompt_text.insert("1.0", text.rstrip("\n"))
+                else:
+                    self.log_message(
+                        f"시스템 프롬프트 파일 인코딩 오류(utf-8/cp949 아님): {self.system_prompt_file_path}"
+                    )
+        except Exception as e:
+            self.log_message(f"시스템 프롬프트 파일 로드 실패({self.system_prompt_file_path}): {e}")
+        self._refresh_system_prompt_path_display()
+
+    def load_system_prompt_from_txt_file(self):
+        """시스템 프롬프트 txt를 선택해 편집 영역에 불러옵니다."""
+        if self.is_crawling or self.ai_busy:
+            messagebox.showinfo(
+                "안내",
+                "크롤링 또는 AI/HTML 작업 중에는 시스템 프롬프트 파일을 불러올 수 없습니다.",
+            )
+            return
+        try:
+            parent = self.system_prompt_file_path.parent
+            initialdir = str(parent) if parent.is_dir() else str(_script_dir)
+        except Exception:
+            initialdir = str(_script_dir)
+        path = filedialog.askopenfilename(
+            title="시스템 프롬프트 txt 파일 선택",
+            initialdir=initialdir,
+            filetypes=[("텍스트 파일", "*.txt"), ("모든 파일", "*.*")],
+        )
+        if not path:
+            return
+        src = Path(path)
+        try:
+            raw = src.read_bytes()
+            text = _decode_guidelines_file_bytes(raw)
+        except OSError as e:
+            messagebox.showerror("불러오기 실패", f"파일을 읽을 수 없습니다.\n{e}")
+            return
+        if text is None:
+            messagebox.showerror(
+                "불러오기 실패",
+                "파일 인코딩을 utf-8 또는 cp949로 읽을 수 없습니다.\n메모장에서 UTF-8로 저장해 보세요.",
+            )
+            return
+        self.system_prompt_text.delete("1.0", tk.END)
+        self.system_prompt_text.insert("1.0", text.rstrip("\n"))
+        self.system_prompt_file_path = src.resolve()
+        self._refresh_system_prompt_path_display()
+        self._save_gui_preferences()
+        messagebox.showinfo(
+            "불러오기 완료",
+            f"시스템 프롬프트를 불러왔습니다.\n\n{self.system_prompt_file_path}",
+        )
+
+    def save_system_prompt_to_txt_file(self):
+        """다른 이름·경로를 지정해 시스템 프롬프트를 UTF-8 txt로 저장."""
+        if self.is_crawling or self.ai_busy:
+            messagebox.showinfo(
+                "안내",
+                "크롤링 또는 AI/HTML 작업 중에는 시스템 프롬프트를 저장할 수 없습니다.",
+            )
+            return
+        try:
+            parent = self.system_prompt_file_path.parent
+            initialfile = self.system_prompt_file_path.name
+            if not parent.is_dir():
+                parent = AI_SYSTEM_PROMPT_PATH.parent
+                initialfile = AI_SYSTEM_PROMPT_PATH.name
+            initialdir = str(parent) if parent.is_dir() else str(_script_dir)
+        except Exception:
+            initialdir = str(_script_dir)
+            initialfile = AI_SYSTEM_PROMPT_PATH.name
+        path = filedialog.asksaveasfilename(
+            title="시스템 프롬프트 저장",
+            initialdir=initialdir,
+            initialfile=initialfile,
+            defaultextension=".txt",
+            filetypes=[("텍스트 파일", "*.txt"), ("모든 파일", "*.*")],
+        )
+        if not path:
+            return
+        out = Path(path)
+        try:
+            body = self.system_prompt_text.get("1.0", tk.END).rstrip("\n")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(body, encoding="utf-8")
+            self.system_prompt_file_path = out.resolve()
+        except Exception as e:
+            messagebox.showerror("저장 실패", f"시스템 프롬프트 파일을 저장할 수 없습니다.\n{e}")
+            return
+        self._refresh_system_prompt_path_display()
+        self._save_gui_preferences()
+        messagebox.showinfo(
+            "저장 완료",
+            f"시스템 프롬프트를 저장했습니다.\n\n{self.system_prompt_file_path}",
+        )
 
     def _load_guidelines_from_disk(self):
         try:
-            if AI_GUIDELINES_PATH.is_file():
-                text = AI_GUIDELINES_PATH.read_text(encoding="utf-8")
-                self.guidelines_text.delete("1.0", tk.END)
-                self.guidelines_text.insert("1.0", text)
+            p = self.guidelines_file_path
+            self.guidelines_text.delete("1.0", tk.END)
+            if p.is_file():
+                raw = p.read_bytes()
+                text = _decode_guidelines_file_bytes(raw)
+                if text is not None:
+                    self.guidelines_text.insert("1.0", text.rstrip("\n"))
+                else:
+                    self.log_message(
+                        f"지침 파일 인코딩 오류(utf-8/cp949 아님): {self.guidelines_file_path}"
+                    )
         except Exception as e:
-            self.log_message(f"지침 파일 로드 실패({AI_GUIDELINES_PATH}): {e}")
+            self.log_message(f"지침 파일 로드 실패({self.guidelines_file_path}): {e}")
+        self._refresh_guidelines_path_display()
 
-    def _save_guidelines_to_disk(self, silent=False):
+    def load_guidelines_from_txt_file(self):
+        """지침 txt 파일을 선택해 편집 영역에 불러옵니다."""
+        if self.is_crawling or self.ai_busy:
+            messagebox.showinfo(
+                "안내",
+                "크롤링 또는 AI/HTML 작업 중에는 지침 파일을 불러올 수 없습니다.",
+            )
+            return
+        try:
+            parent = self.guidelines_file_path.parent
+            initialdir = str(parent) if parent.is_dir() else str(_script_dir)
+        except Exception:
+            initialdir = str(_script_dir)
+        path = filedialog.askopenfilename(
+            title="지침 txt 파일 선택",
+            initialdir=initialdir,
+            filetypes=[("텍스트 파일", "*.txt"), ("모든 파일", "*.*")],
+        )
+        if not path:
+            return
+        src = Path(path)
+        try:
+            raw = src.read_bytes()
+            text = _decode_guidelines_file_bytes(raw)
+        except OSError as e:
+            messagebox.showerror("불러오기 실패", f"파일을 읽을 수 없습니다.\n{e}")
+            return
+        if text is None:
+            messagebox.showerror(
+                "불러오기 실패",
+                "파일 인코딩을 utf-8 또는 cp949로 읽을 수 없습니다.\n메모장에서 UTF-8로 저장해 보세요.",
+            )
+            return
+        self.guidelines_text.delete("1.0", tk.END)
+        self.guidelines_text.insert("1.0", text.rstrip("\n"))
+        self.guidelines_file_path = src.resolve()
+        self._refresh_guidelines_path_display()
+        self._save_gui_preferences()
+        messagebox.showinfo("불러오기 완료", f"지침을 불러왔습니다.\n\n{self.guidelines_file_path}")
+
+    def save_guidelines_to_txt_file(self):
+        """다른 이름·경로를 지정해 지침을 UTF-8 txt로 저장."""
+        if self.is_crawling or self.ai_busy:
+            messagebox.showinfo("안내", "크롤링 또는 AI/HTML 작업 중에는 지침을 저장할 수 없습니다.")
+            return
+        try:
+            parent = self.guidelines_file_path.parent
+            initialfile = self.guidelines_file_path.name
+            if not parent.is_dir():
+                parent = AI_GUIDELINES_PATH.parent
+                initialfile = AI_GUIDELINES_PATH.name
+            initialdir = str(parent) if parent.is_dir() else str(_script_dir)
+        except Exception:
+            initialdir = str(_script_dir)
+            initialfile = AI_GUIDELINES_PATH.name
+        path = filedialog.asksaveasfilename(
+            title="지침 저장",
+            initialdir=initialdir,
+            initialfile=initialfile,
+            defaultextension=".txt",
+            filetypes=[("텍스트 파일", "*.txt"), ("모든 파일", "*.*")],
+        )
+        if not path:
+            return
+        out = Path(path)
         try:
             body = self.guidelines_text.get("1.0", tk.END).rstrip("\n")
-            AI_GUIDELINES_PATH.write_text(body, encoding="utf-8")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(body, encoding="utf-8")
+            self.guidelines_file_path = out.resolve()
         except Exception as e:
-            if not silent:
-                messagebox.showwarning("저장", f"지침 파일 저장 실패: {e}")
-
-    def _schedule_guidelines_autosave(self, _event=None):
-        if self._prefs_loading:
+            messagebox.showerror("저장 실패", f"지침 파일을 저장할 수 없습니다.\n{e}")
             return
-        if self._guidelines_autosave_after_id is not None:
-            try:
-                self.root.after_cancel(self._guidelines_autosave_after_id)
-            except tk.TclError:
-                pass
-        self._guidelines_autosave_after_id = self.root.after(
-            600, self._run_guidelines_autosave
+        self._refresh_guidelines_path_display()
+        self._save_gui_preferences()
+        messagebox.showinfo(
+            "저장 완료",
+            f"지침을 저장했습니다.\n\n{self.guidelines_file_path}",
         )
-
-    def _run_guidelines_autosave(self):
-        self._guidelines_autosave_after_id = None
-        self._save_guidelines_to_disk(silent=True)
-
-    def _flush_guidelines_autosave(self):
-        if self._guidelines_autosave_after_id is not None:
-            try:
-                self.root.after_cancel(self._guidelines_autosave_after_id)
-            except tk.TclError:
-                pass
-            self._guidelines_autosave_after_id = None
-        self._save_guidelines_to_disk(silent=True)
 
     def _load_gui_preferences(self):
         p = GUI_PREFERENCES_PATH
@@ -544,6 +873,18 @@ class BlogCrawlerGUI:
                     self.ai_custom_folder = None
             else:
                 self.ai_custom_folder = None
+            gf = data.get("ai_guidelines_file")
+            if isinstance(gf, str) and gf.strip():
+                try:
+                    self.guidelines_file_path = Path(gf.strip()).expanduser().resolve()
+                except OSError:
+                    pass
+            spf = data.get("ai_system_prompt_file")
+            if isinstance(spf, str) and spf.strip():
+                try:
+                    self.system_prompt_file_path = Path(spf.strip()).expanduser().resolve()
+                except OSError:
+                    pass
             self.openai_model_combo.configure(values=OPENAI_MODEL_CHOICES)
             om = data.get("openai_model")
             if isinstance(om, str) and om.strip():
@@ -559,6 +900,14 @@ class BlogCrawlerGUI:
                 if v not in GEMINI_MODEL_CHOICES:
                     self.gemini_model_combo.configure(values=(v,) + GEMINI_MODEL_CHOICES)
                 self.gemini_model_var.set(v)
+            at = data.get("ai_temperature")
+            if at is not None:
+                tf = coerce_ai_temperature(at)
+                ui = format_ai_temperature_ui(tf)
+                if ui in AI_TEMPERATURE_CHOICES_UI:
+                    self.ai_temperature_var.set(ui)
+                else:
+                    self.ai_temperature_var.set(AI_TEMPERATURE_CHOICES_UI[0])
         finally:
             self._prefs_loading = False
         self.refresh_ai_source_description()
@@ -573,13 +922,26 @@ class BlogCrawlerGUI:
         except (tk.TclError, ValueError, TypeError):
             c = 5
         c = max(1, min(50, c))
+        try:
+            gfp = str(self.guidelines_file_path.resolve())
+        except OSError:
+            gfp = str(self.guidelines_file_path)
+        try:
+            sfp = str(self.system_prompt_file_path.resolve())
+        except OSError:
+            sfp = str(self.system_prompt_file_path)
         data = {
             "keywords": self.keyword_var.get(),
             "crawl_count": c,
             "ai_provider": (self.ai_provider_var.get() or "auto").strip(),
             "openai_model": (self.openai_model_var.get() or "").strip(),
             "gemini_model": (self.gemini_model_var.get() or "").strip(),
+            "ai_temperature": coerce_ai_temperature(
+                (self.ai_temperature_var.get() or "").strip()
+            ),
             "ai_source_folder": self.ai_custom_folder,
+            "ai_guidelines_file": gfp,
+            "ai_system_prompt_file": sfp,
         }
         try:
             GUI_PREFERENCES_PATH.write_text(
@@ -601,6 +963,7 @@ class BlogCrawlerGUI:
         self.ai_provider_var.trace_add("write", self._on_ai_provider_var_changed)
         self.openai_model_var.trace_add("write", self._on_gui_preference_var_write)
         self.gemini_model_var.trace_add("write", self._on_gui_preference_var_write)
+        self.ai_temperature_var.trace_add("write", self._on_gui_preference_var_write)
 
     def _on_ai_provider_var_changed(self, *_args):
         if self._prefs_loading:
@@ -620,6 +983,7 @@ class BlogCrawlerGUI:
             self.ai_provider_combo,
             self.openai_model_combo,
             self.gemini_model_combo,
+            self.ai_temperature_combo,
         ):
             cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_gui_preferences())
 
@@ -642,18 +1006,26 @@ class BlogCrawlerGUI:
     def refresh_ai_source_description(self):
         if self.ai_custom_folder:
             self.ai_source_desc_var.set(
-                "사용자 지정 폴더(그 안의 .txt만 처리): " + self.ai_custom_folder
+                "사용자 지정 폴더: " + self.ai_custom_folder
             )
         else:
-            d = default_crawl_txt_folder()
-            if d:
+            kws = self._parse_keywords_only()
+            if kws:
+                p = Path(get_result_dir(date_included=True, keyword=kws[0]))
                 self.ai_source_desc_var.set(
-                    "기본: result 아래 가장 최근 크롤 키워드 폴더 → " + str(d)
+                    "기본: 첫 번째 키워드 결과 폴더 → " + str(p)
                 )
             else:
-                self.ai_source_desc_var.set(
-                    "기본: 아직 크롤 결과 폴더가 없습니다. 「폴더 선택」으로 txt가 있는 폴더를 지정하세요."
-                )
+                d = default_crawl_txt_folder()
+                if d:
+                    self.ai_source_desc_var.set(
+                        "키워드 미입력 시: 가장 최근 크롤 폴더 → " + str(d)
+                    )
+                else:
+                    self.ai_source_desc_var.set(
+                        "키워드를 입력하면 해당 키워드 result 폴더를 씁니다. "
+                        "또는 「폴더 선택」으로 지정하세요."
+                    )
 
     def pick_ai_source_folder(self):
         d = filedialog.askdirectory(title="AI 글작성에 사용할 txt 폴더 선택")
@@ -673,6 +1045,9 @@ class BlogCrawlerGUI:
             if p.is_dir():
                 return p.resolve()
             return None
+        kws = self._parse_keywords_only()
+        if kws:
+            return Path(get_result_dir(date_included=True, keyword=kws[0])).resolve()
         return default_crawl_txt_folder()
 
     def _set_crawl_busy_ui(self):
@@ -683,10 +1058,16 @@ class BlogCrawlerGUI:
         self.open_result_button.config(state="disabled")
         self.keyword_entry.config(state="disabled")
         self.count_spinbox.config(state="disabled")
+        self.system_prompt_text.config(state="disabled")
+        self.load_system_prompt_button.config(state="disabled")
+        self.save_system_prompt_button.config(state="disabled")
         self.guidelines_text.config(state="disabled")
+        self.load_guidelines_button.config(state="disabled")
+        self.save_guidelines_button.config(state="disabled")
         self.ai_provider_combo.config(state="disabled")
         self.openai_model_combo.config(state="disabled")
         self.gemini_model_combo.config(state="disabled")
+        self.ai_temperature_combo.config(state="disabled")
         self.pick_folder_button.config(state="disabled")
         self.clear_folder_button.config(state="disabled")
 
@@ -698,10 +1079,16 @@ class BlogCrawlerGUI:
         self.open_result_button.config(state="disabled")
         self.keyword_entry.config(state="disabled")
         self.count_spinbox.config(state="disabled")
+        self.system_prompt_text.config(state="disabled")
+        self.load_system_prompt_button.config(state="disabled")
+        self.save_system_prompt_button.config(state="disabled")
         self.guidelines_text.config(state="disabled")
+        self.load_guidelines_button.config(state="disabled")
+        self.save_guidelines_button.config(state="disabled")
         self.ai_provider_combo.config(state="disabled")
         self.openai_model_combo.config(state="disabled")
         self.gemini_model_combo.config(state="disabled")
+        self.ai_temperature_combo.config(state="disabled")
         self.pick_folder_button.config(state="disabled")
         self.clear_folder_button.config(state="disabled")
 
@@ -723,7 +1110,7 @@ class BlogCrawlerGUI:
         self._begin_crawl_thread(keywords, count)
 
     def start_automation_crawl(self):
-        """크롤링 완료 후 같은 세션에서 저장된 txt에 대해 AI 글작성까지 연속 실행"""
+        """키워드마다 크롤 → AI 글작성 → HTML 생성 → 브라우저 실행 후 다음 키워드로 진행"""
         if self.is_crawling or self.ai_busy:
             return
         parsed = self._parse_keywords_count()
@@ -733,17 +1120,17 @@ class BlogCrawlerGUI:
         preview = self._keyword_preview(keywords)
         if not messagebox.askyesno(
             "자동화 확인",
-            f"키워드 {len(keywords)}개({preview}), 각 {count}건 크롤링 후\n"
-            f"이번에 저장된 txt를 키워드 폴더별로 묶어 AI로 블로그 글(.md)을 작성합니다.\n"
-            f"(폴더당 원문 txt를 통합한 완성 글 1편)\n계속하시겠습니까?",
+            f"키워드 {len(keywords)}개({preview}), 각 {count}건씩 순서대로 진행합니다.\n\n"
+            f"키워드마다: 크롤링 → 글작성하기(txt 있으면 통합 / 없으면 무원문 생성, .md+.html·HTML 정리) → 브라우저로 열기\n"
+            f"를 마친 뒤 다음 키워드로 넘어갑니다.\n계속하시겠습니까?",
         ):
             return
         self._pending_auto_ai = True
         self._begin_crawl_thread(keywords, count)
 
     def _begin_crawl_thread(self, keywords, count):
-        self._save_guidelines_to_disk()
         self._save_gui_preferences()
+        # Text 위젯이 아직 활성 상태일 때 스냅샷(비활성화 후 .get() 환경 차이 방지)
         self._snapshot_guidelines_and_provider()
         self._progress_context = "automation_crawl" if self._pending_auto_ai else "crawl"
         self.is_crawling = True
@@ -751,6 +1138,13 @@ class BlogCrawlerGUI:
         self.status_var.set("크롤링 준비 중...")
         self.progress_var.set(0)
         self.clear_log()
+        self.log_message(f"[시스템 프롬프트] API 전달 분량: {len(self._system_prompt_snapshot)}자")
+        if self._guidelines_snapshot:
+            self.log_message(f"[지침] API 전달 분량: {len(self._guidelines_snapshot)}자")
+        else:
+            self.log_message(
+                "[지침] API에 넘길 내용이 없습니다. 지침 입력란 또는 현재 지침 txt를 확인하세요."
+            )
         self.total_posts = 0
         self.completed_posts = 0
         self.current_post_index = 0
@@ -760,46 +1154,69 @@ class BlogCrawlerGUI:
         self.crawl_thread.start()
 
     def start_ai_write(self):
-        """저장된 크롤 txt만 읽어 AI로 md 저장 (진행 중 API 중단은 미지원 — 버튼 비활성화)"""
+        """크롤 txt가 있으면 통합 1편, 없으면 무원문 생성 후 md·html 저장 및 폴더 내 완성 md→html 정리."""
         if self.is_crawling or self.ai_busy:
             return
-        self._save_guidelines_to_disk()
         folder = self._get_ai_txt_source_folder()
         if not folder:
             messagebox.showwarning(
                 "폴더 없음",
-                "처리할 폴더를 찾을 수 없습니다.\n「폴더 선택」으로 txt가 있는 폴더를 지정하거나, 먼저 크롤링하세요.",
+                "저장할 폴더를 정할 수 없습니다.\n"
+                "키워드를 입력해 result 폴더를 쓰거나, 「폴더 선택」으로 폴더를 지정하세요.",
             )
             return
+        folder.mkdir(parents=True, exist_ok=True)
         txts = list_txt_files_in_folder(folder)
-        if not txts:
-            messagebox.showwarning("txt 없음", f"선택된 폴더에 .txt 파일이 없습니다.\n{folder}")
-            return
-        if not messagebox.askyesno(
-            "확인",
-            f"폴더 내 {len(txts)}개의 .txt 원문을 모두 반영해 AI로 블로그 글 1편을 작성합니다.\n"
-            f"완성본(.md)은 선택한 폴더에 바로 저장되며,\n"
-            f"파일명 끝에 날짜·시간이 붙습니다(중복 방지).",
-        ):
-            return
-        self._snapshot_guidelines_and_provider()
+        kws = self._parse_keywords_only()
+        topic_hint = ", ".join(kws) if kws else folder.name
+        if txts:
+            if not messagebox.askyesno(
+                "확인",
+                f"폴더 내 {len(txts)}개의 .txt 원문을 모두 반영해 AI로 블로그 글 1편을 작성합니다.\n"
+                f"완성본(.md·.html) 저장 후, 같은 폴더의 `*_completed_*.md`는 모두 HTML로 맞춥니다.\n\n"
+                f"{folder}",
+            ):
+                return
+            direct = False
+        else:
+            if not messagebox.askyesno(
+                "확인",
+                "참고용 .txt가 없습니다. AI가 주제·지침만으로 블로그 글 1편을 직접 작성합니다.\n"
+                "완성본(.md·.html) 저장 후, 같은 폴더의 `*_completed_*.md`는 모두 HTML로 맞춥니다.\n\n"
+                f"저장 폴더:\n{folder}\n\n"
+                f"주제 힌트: {topic_hint}",
+            ):
+                return
+            direct = True
         self._save_gui_preferences()
         paths = [str(p) for p in txts]
+        self._snapshot_guidelines_and_provider()
         self._progress_context = "ai_only"
         self.ai_busy = True
         self._set_ai_busy_ui()
         self.progress_var.set(0)
         self.status_var.set("AI 글작성 준비 중…")
         self.clear_log()
+        self.log_message(f"[시스템 프롬프트] API 전달 분량: {len(self._system_prompt_snapshot)}자")
+        if self._guidelines_snapshot:
+            self.log_message(f"[지침] API 전달 분량: {len(self._guidelines_snapshot)}자")
+        else:
+            self.log_message(
+                "[지침] 비어 있음 — 무원문 모드에서는 주제 힌트 위주로 작성합니다."
+            )
         self.log_message(f"소스 폴더: {folder}")
-        self.log_message(f"처리 대상 txt: {len(paths)}개 (통합 1편 생성)")
+        if direct:
+            self.log_message(f"모드: 참고 txt 없음 · 주제 힌트: {topic_hint}")
+        else:
+            self.log_message(f"처리 대상 txt: {len(paths)}개 (통합 1편 생성)")
         self.ai_thread = threading.Thread(
-            target=self._run_ai_worker, args=(folder, paths)
+            target=self._run_ai_worker,
+            args=(folder, paths, direct, topic_hint),
         )
         self.ai_thread.daemon = True
         self.ai_thread.start()
 
-    def _run_ai_worker(self, folder, paths):
+    def _run_ai_worker(self, folder, paths, direct=False, topic_hint=""):
         load_project_dotenv()
         try:
             prov = self._provider_snapshot or "auto"
@@ -814,20 +1231,51 @@ class BlogCrawlerGUI:
                 )
 
             fpath = folder if isinstance(folder, Path) else Path(folder)
-            saved = process_folder_combined(
-                fpath,
-                paths,
-                self._guidelines_snapshot,
-                log=log,
-                provider=prov,
-                openai_model=self._openai_model_snapshot,
-                gemini_model=self._gemini_model_snapshot,
-                detail_log=log,
-                progress=prog,
-            )
+            if direct:
+                saved = process_folder_combined_direct(
+                    fpath,
+                    self._guidelines_snapshot,
+                    topic_hint or fpath.name,
+                    log=log,
+                    provider=prov,
+                    system_prompt=self._system_prompt_snapshot,
+                    openai_model=self._openai_model_snapshot,
+                    gemini_model=self._gemini_model_snapshot,
+                    temperature=self._ai_temperature_snapshot,
+                    detail_log=log,
+                    progress=prog,
+                )
+            else:
+                saved = process_folder_combined(
+                    fpath,
+                    paths,
+                    self._guidelines_snapshot,
+                    log=log,
+                    provider=prov,
+                    system_prompt=self._system_prompt_snapshot,
+                    openai_model=self._openai_model_snapshot,
+                    gemini_model=self._gemini_model_snapshot,
+                    temperature=self._ai_temperature_snapshot,
+                    detail_log=log,
+                    progress=prog,
+                )
+            if saved and fpath.is_dir():
+                try:
+                    export_html_from_completed_md_in_folder(fpath, log=log)
+                except Exception as ex:
+                    self.log_message(f"[HTML 정리] 완성 md→html 처리 중 오류: {ex}")
+                    traceback.print_exc()
+            if saved:
+                _md_p, html_p = saved
+                self.root.after(
+                    0,
+                    lambda p=html_p: self._open_html_files_in_browser([p]),
+                )
             self.root.after(
                 0,
-                lambda s=saved, n=len(paths): self._ai_write_finished_single(s, n),
+                lambda s=saved, n=len(paths), d=direct: self._ai_write_finished_single(
+                    s, n, d
+                ),
             )
         except Exception as e:
             err = f"AI 글작성 중 오류: {e}"
@@ -835,15 +1283,27 @@ class BlogCrawlerGUI:
             traceback.print_exc()
             self.root.after(0, lambda m=err: self._ai_write_failed(m))
 
-    def _ai_write_finished_single(self, saved_path, n_txts):
+    def _ai_write_finished_single(self, saved_paths, n_txts, direct_mode=False):
         self.ai_busy = False
         self.refresh_api_usage_display()
         self.status_var.set(f"AI 글작성 종료 | v{__version__}")
         self.open_result_button.config(state="normal")
-        if saved_path:
+        if saved_paths:
+            md_p, html_p = saved_paths
+            if direct_mode:
+                head = (
+                    "참고 txt 없이 주제·지침만으로 작성한 블로그 글 1편이 저장되었습니다.\n"
+                    "같은 폴더의 완성 md 파일은 HTML로 맞춰 두었습니다.\n\n"
+                )
+            else:
+                head = (
+                    f"크롤링 원문 txt {n_txts}개를 통합한 블로그 글 1편이 저장되었습니다.\n"
+                    "같은 폴더의 완성 md 파일은 HTML로 맞춰 두었습니다.\n\n"
+                )
             messagebox.showinfo(
                 "완료",
-                f"크롤링 원문 txt {n_txts}개를 통합한 블로그 글 1편이 저장되었습니다.\n\n{saved_path}",
+                f"{head}"
+                f"MD:\n{md_p}\n\nHTML:\n{html_p}",
             )
         else:
             messagebox.showwarning(
@@ -866,17 +1326,26 @@ class BlogCrawlerGUI:
             self.log_message("사용자에 의해 크롤링이 중지되었습니다.")
 
     def run_crawling(self, keywords, count):
-        """크롤링 실행 (별도 스레드에서 실행)"""
-        session_txt_paths = []
+        """크롤링 실행 (별도 스레드에서 실행). 자동화 시 키워드마다 크롤→글작성→HTML→브라우저 순."""
         try:
             load_project_dotenv()
             gui_stream = self._GuiLogStream(self.process_crawler_log_line)
             any_success = False
+            do_auto_mode = self._pending_auto_ai
+            self._pending_auto_ai = False
+            n_kw = len(keywords)
+            if do_auto_mode:
+                self._auto_seq_n_keywords = n_kw
+            else:
+                self._auto_seq_n_keywords = 0
+
+            prov = self._provider_snapshot or "auto"
 
             for keyword_index, keyword in enumerate(keywords, 1):
                 if not self.is_crawling:
                     break
 
+                self._auto_seq_kw_i = keyword_index
                 self.root.after(0, self.status_var.set, f"키워드 검색 중... ({keyword_index}/{len(keywords)})")
                 self.log_message(f"\n=== [{keyword_index}/{len(keywords)}] 키워드 '{keyword}' 시작 ===")
                 self.log_message(f"키워드 '{keyword}'로 블로그 검색을 시작합니다...")
@@ -900,80 +1369,142 @@ class BlogCrawlerGUI:
 
                 with redirect_stdout(gui_stream), redirect_stderr(gui_stream):
                     saved_list, _out_dir = crawl_multiple_posts(post_urls, keyword)
-                session_txt_paths.extend(saved_list)
+
+                if not self.is_crawling:
+                    break
+
+                if do_auto_mode:
+                    def log_ai(msg):
+                        self.log_message(msg)
+
+                    seg = 100.0 / max(n_kw, 1)
+                    base_ai = (keyword_index - 1) * seg + 0.5 * seg
+
+                    def prog(pct: float, msg: str) -> None:
+                        mapped = base_ai + (pct / 100.0) * (0.42 * seg)
+                        st = (
+                            f"자동화 · [{keyword_index}/{n_kw}] {keyword} · 글작성 · {msg}"
+                        )
+                        self.root.after(
+                            0,
+                            lambda u=mapped, s=st: self._apply_main_progress(u, s),
+                        )
+
+                    saved_pair = None
+                    folder: Path
+                    if saved_list:
+                        folder = Path(saved_list[0]).resolve().parent
+                        paths_str = [str(p) for p in saved_list]
+                        self.log_message(
+                            f"\n[자동화] [{keyword_index}/{n_kw}] '{keyword}' — AI 글작성(원문 통합 1편)…"
+                        )
+                        try:
+                            saved_pair = process_folder_combined(
+                                folder,
+                                paths_str,
+                                self._guidelines_snapshot,
+                                log=log_ai,
+                                provider=prov,
+                                system_prompt=self._system_prompt_snapshot,
+                                openai_model=self._openai_model_snapshot,
+                                gemini_model=self._gemini_model_snapshot,
+                                temperature=self._ai_temperature_snapshot,
+                                detail_log=log_ai,
+                                progress=prog,
+                            )
+                        except Exception as e:
+                            self.log_message(f"[자동화] AI 글작성 실패 ({keyword}): {e}")
+                            traceback.print_exc()
+                    else:
+                        folder = Path(
+                            get_result_dir(date_included=True, keyword=keyword)
+                        ).resolve()
+                        folder.mkdir(parents=True, exist_ok=True)
+                        self.log_message(
+                            f"\n[자동화] [{keyword_index}/{n_kw}] '{keyword}' — "
+                            f"저장된 txt 없음, 무원문 AI 글작성…"
+                        )
+                        try:
+                            saved_pair = process_folder_combined_direct(
+                                folder,
+                                self._guidelines_snapshot,
+                                keyword,
+                                log=log_ai,
+                                provider=prov,
+                                system_prompt=self._system_prompt_snapshot,
+                                openai_model=self._openai_model_snapshot,
+                                gemini_model=self._gemini_model_snapshot,
+                                temperature=self._ai_temperature_snapshot,
+                                detail_log=log_ai,
+                                progress=prog,
+                            )
+                        except Exception as e:
+                            self.log_message(
+                                f"[자동화] 무원문 AI 글작성 실패 ({keyword}): {e}"
+                            )
+                            traceback.print_exc()
+
+                    if saved_pair and self.is_crawling:
+                        self.log_message(
+                            f"[자동화] [{keyword_index}/{n_kw}] '{keyword}' — 완성 md→HTML 정리…"
+                        )
+                        pct_html = (keyword_index - 1) * seg + 0.92 * seg
+                        self.root.after(
+                            0,
+                            lambda p=pct_html, kw=keyword, ki=keyword_index, nk=n_kw: self._apply_main_progress(
+                                p,
+                                f"자동화 · [{ki}/{nk}] {kw} · HTML 정리",
+                            ),
+                        )
+                        html_paths = []
+                        try:
+                            html_paths = export_html_from_completed_md_in_folder(
+                                folder,
+                                log=log_ai,
+                            )
+                        except Exception as e:
+                            self.log_message(
+                                f"[자동화] HTML 정리 실패 ({keyword}): {e}"
+                            )
+                            traceback.print_exc()
+
+                        if html_paths:
+                            paths_copy = list(html_paths)
+                            self.root.after(
+                                0,
+                                lambda paths=paths_copy: self._open_html_files_in_browser(
+                                    paths
+                                ),
+                            )
+                        elif saved_pair:
+                            _md_p, html_p = saved_pair
+                            self.root.after(
+                                0,
+                                lambda p=html_p: self._open_html_files_in_browser([p]),
+                            )
+
+                    pct_done = (keyword_index / max(n_kw, 1)) * 100.0
+                    self.root.after(
+                        0,
+                        lambda p=pct_done, ki=keyword_index, nk=n_kw, kw=keyword: self._apply_main_progress(
+                            min(p, 99.9),
+                            f"자동화 · 키워드 [{ki}/{nk}] '{kw}' 단계 완료",
+                        ),
+                    )
+
+            self._auto_seq_n_keywords = 0
 
             if not self.is_crawling:
-                self.log_message("[자동화] 사용자 중지로 AI 글작성 단계는 실행하지 않습니다.")
-                self._pending_auto_ai = False
+                self.log_message("[자동화] 사용자 중지로 이후 단계는 실행하지 않습니다.")
                 self.root.after(0, self.reset_ui)
                 return
 
             if not any_success:
                 self.root.after(0, lambda: messagebox.showwarning("검색 결과", "입력한 키워드들로 검색된 블로그가 없습니다."))
-                self._pending_auto_ai = False
                 self.root.after(0, self.reset_ui)
                 return
 
-            do_auto = self._pending_auto_ai
-            self._pending_auto_ai = False
-
-            if do_auto:
-                self.log_message("\n=== [자동화] AI 글작성 단계 시작 ===")
-                if not session_txt_paths:
-                    self.log_message("[자동화] 저장된 txt가 없어 AI 글작성을 건너뜁니다.")
-                else:
-                    try:
-                        prov = self._provider_snapshot or "auto"
-
-                        def log_ai(msg):
-                            self.log_message(msg)
-
-                        n_folders = count_distinct_txt_parent_folders(session_txt_paths)
-
-                        def _enter_automation_ai_phase():
-                            self._progress_context = "automation_ai"
-                            self._apply_main_progress(
-                                85.0,
-                                f"자동화 · AI 글작성 시작 (폴더 {n_folders}개)",
-                            )
-
-                        self.root.after(0, _enter_automation_ai_phase)
-
-                        def progress_factory(fi: int, tf: int):
-                            def prog(pct: float, msg: str) -> None:
-                                lo = 85.0 + 15.0 * (fi - 1) / max(tf, 1)
-                                hi = 85.0 + 15.0 * fi / max(tf, 1)
-                                mapped = lo + (hi - lo) * (pct / 100.0)
-                                st = f"자동화 · AI · 폴더 {fi}/{tf} · {msg}"
-                                self.root.after(
-                                    0,
-                                    lambda u=mapped, s=st: self._apply_main_progress(u, s),
-                                )
-
-                            return prog
-
-                        def folder_done(done: int, total: int, name: str) -> None:
-                            pct = 85.0 + 15.0 * done / max(total, 1)
-                            st = f"자동화 · AI 완료 {done}/{total} · {name}"
-                            self.root.after(
-                                0,
-                                lambda u=pct, s=st: self._apply_main_progress(u, s),
-                            )
-
-                        process_session_txt_paths_combined(
-                            session_txt_paths,
-                            self._guidelines_snapshot,
-                            log=log_ai,
-                            provider=prov,
-                            openai_model=self._openai_model_snapshot,
-                            gemini_model=self._gemini_model_snapshot,
-                            detail_log=log_ai,
-                            progress_factory=progress_factory,
-                            folder_progress=folder_done,
-                        )
-                    except Exception as e:
-                        self.log_message(f"[자동화] AI 단계 전체 오류: {e}")
-                        traceback.print_exc()
+            if do_auto_mode:
                 self.root.after(0, self.automation_all_completed)
             else:
                 self.root.after(0, self.crawling_completed)
@@ -982,6 +1513,7 @@ class BlogCrawlerGUI:
             error_msg = f"크롤링 중 오류 발생: {str(e)}"
             self.log_message(error_msg)
             self._pending_auto_ai = False
+            self._auto_seq_n_keywords = 0
             self.root.after(0, lambda: messagebox.showerror("오류", error_msg))
             self.root.after(0, self.reset_ui)
 
@@ -999,17 +1531,19 @@ class BlogCrawlerGUI:
         self.reset_ui()
 
     def automation_all_completed(self):
-        """크롤링 + 자동 AI 글작성 후"""
+        """키워드 순차 자동화(크롤→글작성→HTML→브라우저) 전체 종료."""
         self._progress_context = "idle"
         self.refresh_api_usage_display()
         self.completed_posts = max(self.completed_posts, self.total_posts)
         self.progress_var.set(100)
         self.status_var.set(f"자동화 완료 | 총 딜레이 {self.total_delay_seconds:.2f}초")
-        self.log_message("\n[자동화] 크롤링 및 AI 글작성 흐름이 종료되었습니다.")
+        self.log_message("\n[자동화] 모든 키워드 순차 처리가 끝났습니다.")
         self.open_result_button.config(state="normal")
         messagebox.showinfo(
             "완료",
-            "크롤링 후 AI 글작성(자동화)까지 완료되었습니다.\n로그에서 md 저장 경로를 확인하세요.",
+            "자동화가 완료되었습니다.\n"
+            "각 키워드마다 크롤링 → 글작성 → HTML 생성 후 브라우저에서 열었습니다.\n"
+            "경로는 로그에서 확인할 수 있습니다.",
         )
         self.reset_ui()
 
@@ -1024,16 +1558,39 @@ class BlogCrawlerGUI:
         self.stop_button.config(state="disabled")
         self.keyword_entry.config(state="normal")
         self.count_spinbox.config(state="normal")
+        self.system_prompt_text.config(state="normal")
+        self.load_system_prompt_button.config(state="normal")
+        self.save_system_prompt_button.config(state="normal")
         self.guidelines_text.config(state="normal")
+        self.load_guidelines_button.config(state="normal")
+        self.save_guidelines_button.config(state="normal")
         self.ai_provider_combo.config(state="readonly")
         self.openai_model_combo.config(state="readonly")
         self.gemini_model_combo.config(state="readonly")
+        self.ai_temperature_combo.config(state="readonly")
         self.pick_folder_button.config(state="normal")
         self.clear_folder_button.config(state="normal")
         self.refresh_api_usage_display()
         self._sync_provider_dependent_widgets()
         self.status_var.set(f"준비 완료 | v{__version__}")
         self.progress_var.set(0)
+
+    def _open_html_files_in_browser(self, paths) -> None:
+        """로컬 HTML 파일을 기본 브라우저(또는 연결된 앱)에서 연다."""
+        for p in paths:
+            if not p:
+                continue
+            try:
+                path = Path(p).resolve()
+                if not path.is_file():
+                    self.log_message(f"[브라우저] 파일 없음: {p}")
+                    continue
+                if os.name == "nt":
+                    os.startfile(str(path))
+                else:
+                    webbrowser.open(path.as_uri())
+            except Exception as e:
+                self.log_message(f"[브라우저] 열기 실패 {p}: {e}")
 
     def open_result_folder(self):
         """결과 폴더 열기 (exe/스크립트 위치/result)"""
@@ -1067,16 +1624,17 @@ def main():
     # 창 닫기 이벤트 처리
     def on_closing():
         if app.ai_busy:
-            messagebox.showinfo("안내", "AI 글작성이 진행 중입니다. 완료될 때까지 기다리거나 작업 관리자에서 종료해 주세요.")
+            messagebox.showinfo(
+                "안내",
+                "AI 글작성 또는 HTML 변환이 진행 중입니다. 완료될 때까지 기다리거나 작업 관리자에서 종료해 주세요.",
+            )
             return
         if app.is_crawling:
             if messagebox.askyesno("확인", "크롤링이 진행 중입니다. 정말 종료하시겠습니까?"):
                 app.stop_crawling()
-                app._flush_guidelines_autosave()
                 app._save_gui_preferences()
                 root.destroy()
         else:
-            app._flush_guidelines_autosave()
             app._save_gui_preferences()
             root.destroy()
 
