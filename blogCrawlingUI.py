@@ -8,7 +8,7 @@
 시스템 프롬프트·AI 지침(사용자 프롬프트, 멀티라인)은 각각 「파일 불러오기」로 txt를 선택하거나
 기본(ai_system_prompt.txt, ai_guidelines.txt)에서 시작 시 로드됩니다.
 「시스템 프롬프트 저장하기」「지침 저장하기」는 다른 이름·경로로 저장할 수 있는 저장 대화상자를 띄웁니다.
-검색 키워드·크롤 개수·API 제공자·모델·글작성 소스 폴더·시스템·지침 파일 경로는 gui_preferences.json 에 저장되어 다음 실행 시 복원됩니다.
+검색 키워드·크롤 개수·키워드별 AI 추가 문구·API 제공자·모델·글작성 소스 폴더·시스템·지침 파일 경로는 gui_preferences.json 에 저장되어 다음 실행 시 복원됩니다.
 입력·선택 변경 시 gui_preferences.json 은 자동 저장됩니다.
 AI 글작성 API 호출 성공 횟수는 api_usage_stats.json 에 누적됩니다.
 네이버·OpenAI·Gemini 등 API 키는 프로젝트 폴더의 .env 파일에 넣으면 자동으로 읽습니다.
@@ -130,11 +130,22 @@ class BlogCrawlerGUI:
         # 제목
         title_label = ttk.Label(main_frame, text=f"네이버 블로그 크롤링 도구 v{__version__}",
                                font=("Arial", 16, "bold"))
-        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 20))
+        title_label.grid(row=0, column=0, sticky=tk.W, pady=(0, 16))
+
+        # 탭: 검색 설정 / AI 설정
+        notebook = ttk.Notebook(main_frame)
+        notebook.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10))
+
+        tab_search = ttk.Frame(notebook, padding=0)
+        tab_ai = ttk.Frame(notebook, padding=0)
+        notebook.add(tab_search, text="검색 설정")
+        notebook.add(tab_ai, text="AI 설정")
+        tab_search.columnconfigure(0, weight=1)
+        tab_search.rowconfigure(4, weight=1)
 
         # 키워드 입력 섹션
-        keyword_frame = ttk.LabelFrame(main_frame, text="검색 설정", padding="10")
-        keyword_frame.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N), pady=(0, 15), padx=(0, 12))
+        keyword_frame = ttk.LabelFrame(tab_search, text="검색 설정", padding="10")
+        keyword_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N), pady=(0, 12))
 
         ttk.Label(keyword_frame, text="키워드(콤마로 구분):").grid(row=0, column=0, sticky=tk.W, pady=5)
         self.keyword_var = tk.StringVar()
@@ -146,9 +157,25 @@ class BlogCrawlerGUI:
         self.count_spinbox = tk.Spinbox(keyword_frame, from_=1, to=50, textvariable=self.count_var, width=10)
         self.count_spinbox.grid(row=1, column=1, sticky=tk.W, padx=(10, 0), pady=5)
 
+        self._keyword_extra_content = {}
+        self._keyword_extra_widgets = {}
+        self._keyword_extra_sync_job = None
+        self._keyword_extra_snapshot = {}
+
+        kw_extra_outer = ttk.LabelFrame(
+            tab_search,
+            text="키워드별 AI 추가 문구 (사용자 메시지에 이어 붙여 API로 전달)",
+            padding="8",
+        )
+        kw_extra_outer.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10))
+        kw_extra_outer.columnconfigure(0, weight=1)
+        kw_extra_outer.rowconfigure(0, weight=1)
+        self.keyword_extra_notebook = ttk.Notebook(kw_extra_outer)
+        self.keyword_extra_notebook.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+
         # AI 설정 (지침 · 프로바이더 · 글작성 소스 폴더)
-        ai_frame = ttk.LabelFrame(main_frame, text="AI 글작성", padding="10")
-        ai_frame.grid(row=2, column=0, sticky=(tk.W, tk.E, tk.N), pady=(0, 12), padx=(0, 12))
+        ai_frame = ttk.LabelFrame(tab_ai, text="AI 글작성", padding="10")
+        ai_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
 
         ttk.Label(ai_frame, text="API 제공자:").grid(row=0, column=0, sticky=tk.W, pady=2)
         self.ai_provider_var = tk.StringVar(value="auto")
@@ -298,10 +325,12 @@ class BlogCrawlerGUI:
         self.ai_source_desc_label = ttk.Label(src_row, textvariable=self.ai_source_desc_var, wraplength=480)
         self.ai_source_desc_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
         ai_frame.columnconfigure(2, weight=1)
+        tab_ai.columnconfigure(0, weight=1)
+        tab_ai.rowconfigure(0, weight=1)
 
         # 버튼 프레임
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=3, column=0, pady=(10, 14), padx=(0, 12), sticky=tk.W)
+        button_frame = ttk.Frame(tab_search)
+        button_frame.grid(row=2, column=0, pady=(0, 12), sticky=tk.W)
 
         self.automation_button = ttk.Button(button_frame, text="자동화", command=self.start_automation_crawl)
         self.automation_button.grid(row=0, column=0, padx=(0, 8))
@@ -328,23 +357,17 @@ class BlogCrawlerGUI:
                                           command=self.open_result_folder, state="disabled")
         self.open_result_button.grid(row=0, column=4)
 
-        # 진행바 (왼쪽 열 하단)
-        progress_frame = ttk.LabelFrame(main_frame, text="진행 상황", padding="10")
-        progress_frame.grid(row=4, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10), padx=(0, 12))
+        # 진행바
+        progress_frame = ttk.LabelFrame(tab_search, text="진행 상황", padding="10")
+        progress_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
 
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(progress_frame, variable=self.progress_var, maximum=100)
         self.progress_bar.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=0)
 
-        # 로그 (오른쪽 열 전체 높이)
-        log_frame = ttk.LabelFrame(main_frame, text="로그", padding="10")
-        log_frame.grid(
-            row=1,
-            column=1,
-            rowspan=4,
-            sticky=(tk.W, tk.E, tk.N, tk.S),
-            pady=(0, 10),
-        )
+        # 로그
+        log_frame = ttk.LabelFrame(tab_search, text="로그", padding="10")
+        log_frame.grid(row=4, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 0))
 
         self.log_text = tk.Text(log_frame, height=24, wrap=tk.WORD, state="disabled")
         scrollbar = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
@@ -357,14 +380,13 @@ class BlogCrawlerGUI:
         self.status_var = tk.StringVar()
         self.status_var.set(f"준비 완료 | v{__version__}")
         status_bar = ttk.Label(main_frame, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W)
-        status_bar.grid(row=5, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 0))
+        status_bar.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 0))
 
         # 그리드 설정
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
         main_frame.columnconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=2)
-        main_frame.rowconfigure(4, weight=1)
+        main_frame.rowconfigure(1, weight=1)
         keyword_frame.columnconfigure(1, weight=1)
         progress_frame.columnconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
@@ -408,6 +430,7 @@ class BlogCrawlerGUI:
         self._bind_selection_autosave()
         self._sync_provider_dependent_widgets()
         self.refresh_api_usage_display()
+        self._sync_keyword_extra_tabs()
 
     class _GuiLogStream:
         """print 출력을 GUI 로그로 전달하는 스트림"""
@@ -631,6 +654,102 @@ class BlogCrawlerGUI:
         )
         t_s = (self.ai_temperature_var.get() or "").strip()
         self._ai_temperature_snapshot = coerce_ai_temperature(t_s)
+        self._flush_keyword_extra_to_memory()
+        self._keyword_extra_snapshot = dict(self._keyword_extra_content)
+
+    def _flush_keyword_extra_to_memory(self):
+        for kw, w in list(getattr(self, "_keyword_extra_widgets", {}).items()):
+            if isinstance(w, tk.Text):
+                try:
+                    self._keyword_extra_content[kw] = (
+                        w.get("1.0", tk.END).replace("\r\n", "\n").rstrip("\n")
+                    )
+                except tk.TclError:
+                    pass
+
+    def _on_keyword_extra_text_modified(self, w: tk.Text):
+        try:
+            w.edit_modified(False)
+        except tk.TclError:
+            return
+        if self._prefs_loading:
+            return
+        self._save_gui_preferences()
+
+    def _on_keyword_list_changed_schedule_sync(self, *_args):
+        if self._prefs_loading:
+            return
+        job = getattr(self, "_keyword_extra_sync_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except (ValueError, tk.TclError):
+                pass
+        self._keyword_extra_sync_job = self.root.after(
+            150, self._finish_keyword_extra_sync_job
+        )
+
+    def _finish_keyword_extra_sync_job(self):
+        self._keyword_extra_sync_job = None
+        self._sync_keyword_extra_tabs()
+        self._save_gui_preferences()
+
+    def _sync_keyword_extra_tabs(self):
+        nb = getattr(self, "keyword_extra_notebook", None)
+        if nb is None:
+            return
+        self._flush_keyword_extra_to_memory()
+        kws = self.parse_keywords((self.keyword_var.get() or "").strip())
+        try:
+            while nb.index("end") > 0:
+                nb.forget(0)
+        except tk.TclError:
+            return
+        self._keyword_extra_widgets = {}
+        busy = self.is_crawling or self.ai_busy
+        if not kws:
+            placeholder = ttk.Frame(nb, padding=8)
+            nb.add(placeholder, text="키워드")
+            ttk.Label(
+                placeholder,
+                text="콤마로 구분한 키워드를 입력하면 키워드마다 탭·입력란이 생깁니다.",
+                wraplength=560,
+            ).pack(anchor=tk.W)
+            return
+        for kw in kws:
+            tab_title = kw if len(kw) <= 20 else kw[:17] + "…"
+            fr = ttk.Frame(nb, padding=6)
+            nb.add(fr, text=tab_title)
+            fr.columnconfigure(0, weight=1)
+            fr.rowconfigure(0, weight=1)
+            tx = tk.Text(fr, height=5, width=72, wrap=tk.WORD)
+            tx.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+            tx.insert("1.0", self._keyword_extra_content.get(kw, ""))
+            tx.bind(
+                "<<Modified>>",
+                lambda _e, tw=tx: self._on_keyword_extra_text_modified(tw),
+            )
+            self._keyword_extra_widgets[kw] = tx
+            if busy:
+                tx.config(state="disabled")
+
+    def _keyword_extra_for_folder(self, folder) -> str:
+        """오늘 날짜 result 경로·키워드 목록으로 매칭되는 키워드 추가 문구."""
+        self._flush_keyword_extra_to_memory()
+        folder = Path(folder).resolve()
+        kws = self._parse_keywords_only()
+        for kw in kws:
+            try:
+                expected = Path(
+                    get_result_dir(date_included=True, keyword=kw)
+                ).resolve()
+            except OSError:
+                continue
+            if expected == folder:
+                return (self._keyword_extra_content.get(kw) or "").strip()
+        if len(kws) == 1:
+            return (self._keyword_extra_content.get(kws[0]) or "").strip()
+        return ""
 
     def _refresh_guidelines_path_display(self):
         try:
@@ -858,6 +977,14 @@ class BlogCrawlerGUI:
         try:
             if isinstance(data.get("keywords"), str):
                 self.keyword_var.set(data["keywords"])
+            raw_extras = data.get("keyword_extra_by_keyword")
+            if isinstance(raw_extras, dict):
+                self._keyword_extra_content = {
+                    str(k): (str(v) if v is not None else "")
+                    for k, v in raw_extras.items()
+                }
+            else:
+                self._keyword_extra_content = {}
             c = data.get("crawl_count")
             if isinstance(c, int) and 1 <= c <= 50:
                 self.count_var.set(c)
@@ -917,6 +1044,7 @@ class BlogCrawlerGUI:
     def _save_gui_preferences(self):
         if self._prefs_loading:
             return
+        self._flush_keyword_extra_to_memory()
         try:
             c = int(self.count_var.get())
         except (tk.TclError, ValueError, TypeError):
@@ -942,6 +1070,7 @@ class BlogCrawlerGUI:
             "ai_source_folder": self.ai_custom_folder,
             "ai_guidelines_file": gfp,
             "ai_system_prompt_file": sfp,
+            "keyword_extra_by_keyword": dict(self._keyword_extra_content),
         }
         try:
             GUI_PREFERENCES_PATH.write_text(
@@ -958,6 +1087,7 @@ class BlogCrawlerGUI:
 
     def _bind_gui_preferences_traces(self):
         self.keyword_var.trace_add("write", self._on_gui_preference_var_write)
+        self.keyword_var.trace_add("write", self._on_keyword_list_changed_schedule_sync)
         self.count_var.trace_add("write", self._on_gui_preference_var_write)
         self.ai_provider_var.trace_add("write", self._on_gui_preference_var_write)
         self.ai_provider_var.trace_add("write", self._on_ai_provider_var_changed)
@@ -1070,6 +1200,9 @@ class BlogCrawlerGUI:
         self.ai_temperature_combo.config(state="disabled")
         self.pick_folder_button.config(state="disabled")
         self.clear_folder_button.config(state="disabled")
+        for _kw, w in list(getattr(self, "_keyword_extra_widgets", {}).items()):
+            if isinstance(w, tk.Text):
+                w.config(state="disabled")
 
     def _set_ai_busy_ui(self):
         self.start_button.config(state="disabled")
@@ -1091,6 +1224,9 @@ class BlogCrawlerGUI:
         self.ai_temperature_combo.config(state="disabled")
         self.pick_folder_button.config(state="disabled")
         self.clear_folder_button.config(state="disabled")
+        for _kw, w in list(getattr(self, "_keyword_extra_widgets", {}).items()):
+            if isinstance(w, tk.Text):
+                w.config(state="disabled")
 
     def start_crawl_only(self):
         """크롤링만 수행"""
@@ -1129,6 +1265,15 @@ class BlogCrawlerGUI:
         self._begin_crawl_thread(keywords, count)
 
     def _begin_crawl_thread(self, keywords, count):
+        # 키워드 입력 직후 탭 갱신(디바운스)이 남아 있으면 먼저 맞춘 뒤 스냅샷
+        job = getattr(self, "_keyword_extra_sync_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except (ValueError, tk.TclError):
+                pass
+            self._keyword_extra_sync_job = None
+        self._sync_keyword_extra_tabs()
         self._save_gui_preferences()
         # Text 위젯이 아직 활성 상태일 때 스냅샷(비활성화 후 .get() 환경 차이 방지)
         self._snapshot_guidelines_and_provider()
@@ -1209,14 +1354,15 @@ class BlogCrawlerGUI:
             self.log_message(f"모드: 참고 txt 없음 · 주제 힌트: {topic_hint}")
         else:
             self.log_message(f"처리 대상 txt: {len(paths)}개 (통합 1편 생성)")
+        keyword_extra = self._keyword_extra_for_folder(folder)
         self.ai_thread = threading.Thread(
             target=self._run_ai_worker,
-            args=(folder, paths, direct, topic_hint),
+            args=(folder, paths, direct, topic_hint, keyword_extra),
         )
         self.ai_thread.daemon = True
         self.ai_thread.start()
 
-    def _run_ai_worker(self, folder, paths, direct=False, topic_hint=""):
+    def _run_ai_worker(self, folder, paths, direct=False, topic_hint="", keyword_extra=""):
         load_project_dotenv()
         try:
             prov = self._provider_snapshot or "auto"
@@ -1244,6 +1390,7 @@ class BlogCrawlerGUI:
                     temperature=self._ai_temperature_snapshot,
                     detail_log=log,
                     progress=prog,
+                    keyword_extra=keyword_extra,
                 )
             else:
                 saved = process_folder_combined(
@@ -1258,6 +1405,7 @@ class BlogCrawlerGUI:
                     temperature=self._ai_temperature_snapshot,
                     detail_log=log,
                     progress=prog,
+                    keyword_extra=keyword_extra,
                 )
             if saved and fpath.is_dir():
                 try:
@@ -1399,6 +1547,7 @@ class BlogCrawlerGUI:
                             f"\n[자동화] [{keyword_index}/{n_kw}] '{keyword}' — AI 글작성(원문 통합 1편)…"
                         )
                         try:
+                            ke = self._keyword_extra_snapshot.get(keyword, "")
                             saved_pair = process_folder_combined(
                                 folder,
                                 paths_str,
@@ -1411,6 +1560,7 @@ class BlogCrawlerGUI:
                                 temperature=self._ai_temperature_snapshot,
                                 detail_log=log_ai,
                                 progress=prog,
+                                keyword_extra=ke,
                             )
                         except Exception as e:
                             self.log_message(f"[자동화] AI 글작성 실패 ({keyword}): {e}")
@@ -1425,6 +1575,7 @@ class BlogCrawlerGUI:
                             f"저장된 txt 없음, 무원문 AI 글작성…"
                         )
                         try:
+                            ke = self._keyword_extra_snapshot.get(keyword, "")
                             saved_pair = process_folder_combined_direct(
                                 folder,
                                 self._guidelines_snapshot,
@@ -1437,6 +1588,7 @@ class BlogCrawlerGUI:
                                 temperature=self._ai_temperature_snapshot,
                                 detail_log=log_ai,
                                 progress=prog,
+                                keyword_extra=ke,
                             )
                         except Exception as e:
                             self.log_message(
@@ -1570,6 +1722,9 @@ class BlogCrawlerGUI:
         self.ai_temperature_combo.config(state="readonly")
         self.pick_folder_button.config(state="normal")
         self.clear_folder_button.config(state="normal")
+        for _kw, w in list(getattr(self, "_keyword_extra_widgets", {}).items()):
+            if isinstance(w, tk.Text):
+                w.config(state="normal")
         self.refresh_api_usage_display()
         self._sync_provider_dependent_widgets()
         self.status_var.set(f"준비 완료 | v{__version__}")

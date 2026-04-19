@@ -101,6 +101,8 @@ def read_system_prompt_for_api(
 
 # OpenAI 글작성에 허용하는 모델만(콤보·검증 공통; API 키·플랜에 따라 실제 호출은 제한될 수 있음)
 OPENAI_MODEL_CHOICES: Tuple[str, ...] = ("gpt-5.4",)
+# Responses API 내장 웹 검색(https://platform.openai.com/docs/guides/tools-web-search)
+OPENAI_RESPONSES_TOOLS_WEB_SEARCH: List[dict] = [{"type": "web_search"}]
 GEMINI_MODEL_CHOICES: Tuple[str, ...] = (
     "gemini-2.0-flash",
     "gemini-1.5-flash",
@@ -314,7 +316,7 @@ def wrap_blog_markdown_as_html(markdown_body: str) -> str:
 """
 
 
-def _user_prompt(raw_txt: str, guidelines: str) -> str:
+def _user_prompt(raw_txt: str, guidelines: str, keyword_extra: str = "") -> str:
     parts = [
         "아래는 크롤링된 원문입니다. 이를 참고해 완성 블로그 글을 마크다운으로 작성하세요.\n\n",
         "--- 원문 시작 ---\n",
@@ -325,10 +327,16 @@ def _user_prompt(raw_txt: str, guidelines: str) -> str:
         parts.append("\n추가 지침(사용자):\n")
         parts.append(guidelines.strip())
         parts.append("\n")
+    if (keyword_extra or "").strip():
+        parts.append("\n키워드별 추가 요청:\n")
+        parts.append(keyword_extra.strip())
+        parts.append("\n")
     return "".join(parts)
 
 
-def _user_prompt_no_crawl_source(guidelines: str, topic_hint: str) -> str:
+def _user_prompt_no_crawl_source(
+    guidelines: str, topic_hint: str, keyword_extra: str = ""
+) -> str:
     """크롤 원문 없이 주제·지침만으로 글을 쓰도록 하는 사용자 메시지."""
     parts = [
         "아래 요청에는 크롤링된 참고 원문(txt)이 없습니다. "
@@ -346,6 +354,10 @@ def _user_prompt_no_crawl_source(guidelines: str, topic_hint: str) -> str:
             "[작성 지침]\n"
             "별도 지침이 없으면 위 주제에 맞는 유용한 정보성 한국어 블로그 글을 한 편 완성하세요.\n"
         )
+    if (keyword_extra or "").strip():
+        parts.append("\n[키워드별 추가 요청]\n")
+        parts.append(keyword_extra.strip())
+        parts.append("\n")
     return "".join(parts)
 
 
@@ -439,6 +451,7 @@ def generate_blog_markdown(
     temperature: Optional[float] = None,
     detail_log: Optional[Callable[[str], None]] = None,
     user_message_override: Optional[str] = None,
+    keyword_extra: str = "",
 ) -> str:
     """원문 txt 전체 문자열을 받아 완성 마크다운 문자열을 반환."""
     from blogcontentsClawring import load_project_dotenv
@@ -446,10 +459,13 @@ def generate_blog_markdown(
     load_project_dotenv()
     prov = _resolve_provider(provider)
     system = read_system_prompt_for_api(system_prompt, file_path=system_prompt_file)
+    ke = (keyword_extra or "").strip()
     if user_message_override is not None:
         user = user_message_override.strip()
+        if ke:
+            user = user.rstrip() + "\n\n[키워드별 추가 요청]\n" + ke + "\n"
     else:
-        user = _user_prompt(raw_txt, user_guidelines)
+        user = _user_prompt(raw_txt, user_guidelines, keyword_extra)
 
     temp_raw = temperature
     if temp_raw is None:
@@ -477,29 +493,30 @@ def generate_blog_markdown(
             detail_log,
             "========== [API 글쓰기 요청] OpenAI ==========",
             f"모델: {model}",
-            "엔드포인트: chat.completions",
+            "엔드포인트: responses (tools=web_search)",
             f"temperature: {temp_f}",
-            f"--- system 메시지 ({len(system)}자) ---",
+            f"--- instructions(시스템) ({len(system)}자) ---",
             system,
-            f"--- user 메시지 ({len(user)}자) ---",
+            f"--- input(user) ({len(user)}자) ---",
             user,
             "========== [요청 본문 끝] ==========",
         )
         client = OpenAI()
-        resp = client.chat.completions.create(
+        resp = client.responses.create(
             model=model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            instructions=system,
+            input=user,
             temperature=temp_f,
+            tools=OPENAI_RESPONSES_TOOLS_WEB_SEARCH,
         )
-        text = (resp.choices[0].message.content or "").strip()
-        finish = getattr(resp.choices[0], "finish_reason", None)
+        text = (resp.output_text or "").strip()
+        st = getattr(resp, "status", None)
+        inc = getattr(resp, "incomplete_details", None)
         _emit_detail_log(
             detail_log,
             "========== [API 응답] OpenAI ==========",
-            f"finish_reason: {finish}",
+            f"status: {st}",
+            f"incomplete_details: {inc}",
             f"--- assistant 본문 ({len(text)}자) ---",
             text if text else "(빈 문자열)",
             "========== [응답 끝] ==========",
@@ -626,6 +643,7 @@ def process_folder_combined(
     temperature: Optional[float] = None,
     detail_log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float, str], None]] = None,
+    keyword_extra: str = "",
 ) -> Optional[Tuple[str, str]]:
     """
     폴더 내 txt 전체를 한 번에 API에 넘겨 완성 md·html 1쌍 저장. 성공 시 (md_path, html_path), 실패 시 None.
@@ -661,6 +679,7 @@ def process_folder_combined(
             gemini_model=gemini_model,
             temperature=temperature,
             detail_log=detail_log,
+            keyword_extra=keyword_extra,
         )
         _p(88.0, "MD·HTML 저장 중…")
         md_path, html_path = save_combined_folder_blog_outputs(folder, md)
@@ -689,6 +708,7 @@ def process_folder_combined_direct(
     temperature: Optional[float] = None,
     detail_log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[float, str], None]] = None,
+    keyword_extra: str = "",
 ) -> Optional[Tuple[str, str]]:
     """
     참고 txt 없이 주제·지침만으로 완성 md·html 1쌍 저장. 성공 시 (md_path, html_path), 실패 시 None.
@@ -713,7 +733,9 @@ def process_folder_combined_direct(
             "이번 요청에는 크롤링·참고용 원문(txt)이 제공되지 않습니다. "
             "사용자 메시지의 주제·키워드와 지침만을 바탕으로 완성 블로그 글을 마크다운으로 직접 작성하세요.\n\n"
         ) + base_system
-        user_msg = _user_prompt_no_crawl_source(user_guidelines, topic_hint)
+        user_msg = _user_prompt_no_crawl_source(
+            user_guidelines, topic_hint, keyword_extra
+        )
         _p(35.0, "API로 블로그 글 생성 요청 중…")
         md = generate_blog_markdown(
             "",
@@ -726,6 +748,7 @@ def process_folder_combined_direct(
             temperature=temperature,
             detail_log=detail_log,
             user_message_override=user_msg,
+            keyword_extra="",
         )
         _p(88.0, "MD·HTML 저장 중…")
         md_path, html_path = save_combined_folder_blog_outputs(out_dir, md)
